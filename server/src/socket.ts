@@ -78,7 +78,7 @@ export const setupSocket = (httpServer: HttpServer) => {
                 roomUser.set(documentId, userInRoom);
 
                 io.to(documentId).emit("presence-update", userInRoom);
-                console.log(`👤 ${user.name} joined ${documentId} with color ${color}`);
+                console.log(`${user.name} joined ${documentId} with color ${color}`);
 
             } catch (error) {
                 console.error("Database error during join:", error);
