@@ -21,42 +21,82 @@ interface DocumentMargins {
     right: number;
 }
 
+interface YjsInitializationClaim {
+    socketId: string;
+    timeout: ReturnType<typeof setTimeout> | null;
+    initializing: boolean;
+}
+
 const generateRandomColor = (): string => {
     const hue = Math.floor(Math.random() * 360);
     return `hsl(${hue}, 80%, 45%)`;
 };
 
 export const setupSocket = (httpServer: HttpServer) => {
-    // In-memory collaboration state.
+    // Existing in-memory collaboration state.
     const documentVersions = new Map<string, number>();
     const roomUser = new Map<string, PresenceUser[]>();
     const documentSteps = new Map<string, any[]>();
     const documentMargins = new Map<string, DocumentMargins>();
 
-    // Yjs document instances, one per document.
+    // One Yjs document per document ID.
     const yDocuments = new Map<string, Y.Doc>();
-
-    // Prevent multiple simultaneous database loads for the same document.
     const yDocumentLoading = new Map<string, Promise<Y.Doc>>();
 
-    // Debounced database persistence timers.
+    // Debounced persistence.
     const yPersistenceTimers = new Map<
         string,
         ReturnType<typeof setTimeout>
     >();
 
-    const legacyDocumentContent = new Map<string, string | null>();
+    // Serializes database writes for each document.
+    const yPersistenceQueues = new Map<string, Promise<void>>();
 
-    // Ensures only one client initializes a legacy document.
-    interface YjsInitializationClaim {
-        socketId: string;
-        timeout: ReturnType<typeof setTimeout>;
-    }
+    // Serializes Yjs mutations and initialization for each document.
+    const documentOperationQueues = new Map<string, Promise<void>>();
+
+    const legacyDocumentContent = new Map<string, string | null>();
 
     const yjsInitializationClaims = new Map<
         string,
         YjsInitializationClaim
     >();
+
+    // --------------------------------------------------
+    // PER-DOCUMENT OPERATION LOCK
+    // --------------------------------------------------
+
+    const runDocumentOperation = async <T>(
+        documentId: string,
+        operation: () => Promise<T>
+    ): Promise<T> => {
+        const previous =
+            documentOperationQueues.get(documentId) ?? Promise.resolve();
+
+        let release!: () => void;
+
+        const current = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+
+        documentOperationQueues.set(documentId, current);
+
+        await previous.catch(() => undefined);
+
+        try {
+            return await operation();
+        } finally {
+            release();
+
+            if (documentOperationQueues.get(documentId) === current) {
+                documentOperationQueues.delete(documentId);
+            }
+        }
+    };
+
+    // --------------------------------------------------
+    // YJS DOCUMENT LOADING
+    // --------------------------------------------------
 
     const getYDocument = async (
         documentId: string
@@ -88,7 +128,6 @@ export const setupSocket = (httpServer: HttpServer) => {
 
             const ydoc = new Y.Doc();
 
-            // Preserve legacy HTML for one-time Yjs initialization.
             if (!document.yjsState) {
                 legacyDocumentContent.set(
                     documentId,
@@ -98,12 +137,14 @@ export const setupSocket = (httpServer: HttpServer) => {
                 );
             }
 
-            // Restore the persisted Yjs state.
             if (document.yjsState) {
-                Y.applyUpdate(
-                    ydoc,
-                    new Uint8Array(document.yjsState)
+                const persistedState = new Uint8Array(
+                    document.yjsState
                 );
+
+                if (persistedState.byteLength > 0) {
+                    Y.applyUpdate(ydoc, persistedState);
+                }
             }
 
             ydoc.on("update", () => {
@@ -124,6 +165,49 @@ export const setupSocket = (httpServer: HttpServer) => {
         }
     };
 
+    // --------------------------------------------------
+    // YJS PERSISTENCE
+    // --------------------------------------------------
+
+    // Accepts a snapshot, not a live Y.Doc.
+    // This prevents queued writes from encoding a changing document later.
+    const persistYjsState = (
+        documentId: string,
+        state: Uint8Array
+    ): Promise<void> => {
+        const snapshot = Buffer.from(state);
+
+        const previous =
+            yPersistenceQueues.get(documentId) ?? Promise.resolve();
+
+        const current = previous.catch(() => undefined).then(async () => {
+            await prisma.document.update({
+                where: { id: documentId },
+                data: {
+                    yjsState: snapshot,
+                },
+            });
+
+            console.log(`Yjs state persisted: ${documentId}`);
+        });
+
+        yPersistenceQueues.set(documentId, current);
+
+        return current.finally(() => {
+            if (yPersistenceQueues.get(documentId) === current) {
+                yPersistenceQueues.delete(documentId);
+            }
+        });
+    };
+
+    const persistCurrentYjsState = async (
+        documentId: string,
+        ydoc: Y.Doc
+    ): Promise<void> => {
+        const snapshot = Y.encodeStateAsUpdate(ydoc);
+        await persistYjsState(documentId, snapshot);
+    };
+
     const scheduleYjsPersistence = (
         documentId: string,
         ydoc: Y.Doc
@@ -135,30 +219,18 @@ export const setupSocket = (httpServer: HttpServer) => {
             clearTimeout(existingTimer);
         }
 
-        const timer = setTimeout(async () => {
+        const timer = setTimeout(() => {
             yPersistenceTimers.delete(documentId);
 
-            try {
-                const state = Buffer.from(
-                    Y.encodeStateAsUpdate(ydoc)
-                );
-
-                await prisma.document.update({
-                    where: { id: documentId },
-                    data: {
-                        yjsState: state,
-                    },
-                });
-
-                console.log(
-                    `Yjs state persisted: ${documentId}`
-                );
-            } catch (error) {
-                console.error(
-                    `Yjs persistence failed: ${documentId}`,
-                    error
-                );
-            }
+            // Capture the current state when the timer fires.
+            void persistCurrentYjsState(documentId, ydoc).catch(
+                (error) => {
+                    console.error(
+                        `Yjs persistence failed: ${documentId}`,
+                        error
+                    );
+                }
+            );
         }, 500);
 
         yPersistenceTimers.set(documentId, timer);
@@ -178,6 +250,10 @@ export const setupSocket = (httpServer: HttpServer) => {
         return null;
     };
 
+    // --------------------------------------------------
+    // SOCKET.IO SERVER
+    // --------------------------------------------------
+
     const io = new Server(httpServer, {
         cors: {
             origin:
@@ -191,10 +267,15 @@ export const setupSocket = (httpServer: HttpServer) => {
         maxHttpBufferSize: 12 * 1024 * 1024,
     });
 
+    // --------------------------------------------------
+    // INITIALIZATION CLAIM MANAGEMENT
+    // --------------------------------------------------
+
     const releaseYjsInitializationClaim = (
         documentId: string,
         socketId: string,
-        notify = true
+        notify = true,
+        force = false
     ) => {
         const claim = yjsInitializationClaims.get(documentId);
 
@@ -202,7 +283,15 @@ export const setupSocket = (httpServer: HttpServer) => {
             return;
         }
 
-        clearTimeout(claim.timeout);
+        // Do not release an active initialization operation accidentally.
+        if (claim.initializing && !force) {
+            return;
+        }
+
+        if (claim.timeout) {
+            clearTimeout(claim.timeout);
+        }
+
         yjsInitializationClaims.delete(documentId);
 
         if (notify) {
@@ -242,7 +331,6 @@ export const setupSocket = (httpServer: HttpServer) => {
                 return next(new Error("Invalid authentication token"));
             }
 
-            // Identity is taken exclusively from the verified token.
             socket.data.userId = payload.sub;
             socket.data.userName =
                 typeof payload.name === "string"
@@ -323,10 +411,7 @@ export const setupSocket = (httpServer: HttpServer) => {
             roomUser.set(documentId, updatedUsers);
         }
 
-        io.to(documentId).emit(
-            "presence-update",
-            updatedUsers
-        );
+        io.to(documentId).emit("presence-update", updatedUsers);
     };
 
     const removeFromDocument = async (
@@ -396,9 +481,7 @@ export const setupSocket = (httpServer: HttpServer) => {
     // --------------------------------------------------
 
     io.on("connection", (socket) => {
-        console.log(
-            `Authenticated connection: ${socket.id}`
-        );
+        console.log(`Authenticated connection: ${socket.id}`);
 
         socket.data.joinedDocuments = new Set<string>();
 
@@ -410,7 +493,9 @@ export const setupSocket = (httpServer: HttpServer) => {
             "join-document",
             async (
                 documentId: string,
-                callback?: (result: { ok: boolean; message?: string }) => void
+                callback?: (
+                    result: { ok: boolean; message?: string }
+                ) => void
             ) => {
                 try {
                     const userId = socket.data.userId;
@@ -429,9 +514,9 @@ export const setupSocket = (httpServer: HttpServer) => {
 
                         callback?.({
                             ok: false,
-                            message: "Invalid document access."
+                            message: "Invalid document access.",
                         });
-                        
+
                         return;
                     }
 
@@ -448,12 +533,12 @@ export const setupSocket = (httpServer: HttpServer) => {
 
                         callback?.({
                             ok: false,
-                            message: "You do not have permission."
+                            message: "You do not have permission.",
                         });
+
                         return;
                     }
 
-                    // Avoid duplicate presence entries.
                     const joinedDocuments: Set<string> =
                         socket.data.joinedDocuments;
 
@@ -462,33 +547,42 @@ export const setupSocket = (httpServer: HttpServer) => {
                         return;
                     }
 
-                    await socket.join(documentId);
+                    // Mark as joining before awaiting socket.join().
+                    // This prevents duplicate concurrent join requests.
                     joinedDocuments.add(documentId);
 
-                    const user: PresenceUser = {
-                        id: socket.id,
-                        dbUserId: userId,
-                        color: generateRandomColor(),
-                        name: userName,
-                        role,
-                    };
+                    try {
+                        await socket.join(documentId);
 
-                    const users = roomUser.get(documentId) || [];
+                        const user: PresenceUser = {
+                            id: socket.id,
+                            dbUserId: userId,
+                            color: generateRandomColor(),
+                            name: userName,
+                            role,
+                        };
 
-                    users.push(user);
-                    roomUser.set(documentId, users);
+                        const users = roomUser.get(documentId) || [];
+                        users.push(user);
+                        roomUser.set(documentId, users);
 
-                    io.to(documentId).emit("presence-update", users);
-                    console.log(`${userName} joined ${documentId} as ${role}`);
+                        io.to(documentId).emit(
+                            "presence-update",
+                            users
+                        );
 
-                    socket.emit("document-joined", documentId);
+                        console.log(
+                            `${userName} joined ${documentId} as ${role}`
+                        );
 
-                    callback?.({ ok: true });
+                        socket.emit("document-joined", documentId);
+                        callback?.({ ok: true });
+                    } catch (error) {
+                        joinedDocuments.delete(documentId);
+                        throw error;
+                    }
                 } catch (error) {
-                    console.error(
-                        "Error joining document:",
-                        error
-                    );
+                    console.error("Error joining document:", error);
 
                     socket.emit(
                         "access-denied",
@@ -497,10 +591,11 @@ export const setupSocket = (httpServer: HttpServer) => {
 
                     callback?.({
                         ok: false,
-                        message: "Server error verifying document access."
+                        message: "Server error verifying document access.",
                     });
                 }
-            });
+            }
+        );
 
         // --------------------------------------------------
         // SEND DOCUMENT CHANGES
@@ -517,9 +612,7 @@ export const setupSocket = (httpServer: HttpServer) => {
                         true
                     );
 
-                    if (!role) {
-                        return;
-                    }
+                    if (!role) return;
 
                     if (
                         !Array.isArray(data) ||
@@ -529,7 +622,6 @@ export const setupSocket = (httpServer: HttpServer) => {
                         return;
                     }
 
-                    // Only accept JSON-like ProseMirror step objects.
                     if (
                         data.some(
                             (step) =>
@@ -592,9 +684,7 @@ export const setupSocket = (httpServer: HttpServer) => {
                         documentId
                     );
 
-                    if (!role) {
-                        return;
-                    }
+                    if (!role) return;
 
                     const history =
                         documentSteps.get(documentId) || [];
@@ -605,10 +695,7 @@ export const setupSocket = (httpServer: HttpServer) => {
                         documentMargins.get(documentId);
 
                     if (currentMargins) {
-                        socket.emit(
-                            "receive-ruler",
-                            currentMargins
-                        );
+                        socket.emit("receive-ruler", currentMargins);
                     }
                 } catch (error) {
                     console.error(
@@ -649,11 +736,8 @@ export const setupSocket = (httpServer: HttpServer) => {
                         roomUser.get(documentId) || []
                     ).find((item) => item.id === socket.id);
 
-                    if (!user) {
-                        return;
-                    }
+                    if (!user) return;
 
-                    // Override identity fields to prevent impersonation.
                     const safeCursorData = {
                         ...(cursorData as Record<string, unknown>),
                         userId: socket.data.userId,
@@ -668,10 +752,7 @@ export const setupSocket = (httpServer: HttpServer) => {
                         safeCursorData
                     );
                 } catch (error) {
-                    console.error(
-                        "Error relaying cursor:",
-                        error
-                    );
+                    console.error("Error relaying cursor:", error);
                 }
             }
         );
@@ -714,16 +795,13 @@ export const setupSocket = (httpServer: HttpServer) => {
                         margins
                     );
                 } catch (error) {
-                    console.error(
-                        "Error updating ruler:",
-                        error
-                    );
+                    console.error("Error updating ruler:", error);
                 }
             }
         );
 
         // --------------------------------------------------
-        // SAVE DOCUMENT SNAPSHOT
+        // SAVE LEGACY DOCUMENT SNAPSHOT
         // OWNER / EDITOR ONLY
         // --------------------------------------------------
 
@@ -750,14 +828,9 @@ export const setupSocket = (httpServer: HttpServer) => {
                     }
 
                     await prisma.document.update({
-                        where: {
-                            id: documentId,
-                        },
+                        where: { id: documentId },
                         data: {
-                            content: Buffer.from(
-                                content,
-                                "utf-8"
-                            ),
+                            content: Buffer.from(content, "utf-8"),
                         },
                     });
 
@@ -778,9 +851,7 @@ export const setupSocket = (httpServer: HttpServer) => {
         // --------------------------------------------------
 
         socket.on("disconnect", () => {
-            console.log(
-                `Disconnected: ${socket.id}`
-            );
+            console.log(`Disconnected: ${socket.id}`);
 
             const joinedDocuments: Set<string> =
                 socket.data.joinedDocuments || new Set();
@@ -788,6 +859,8 @@ export const setupSocket = (httpServer: HttpServer) => {
             for (const documentId of joinedDocuments) {
                 removePresence(socket, documentId);
 
+                // An active initialization is allowed to finish.
+                // Its handler releases the claim when it completes.
                 releaseYjsInitializationClaim(
                     documentId,
                     socket.id
@@ -804,7 +877,10 @@ export const setupSocket = (httpServer: HttpServer) => {
 
         socket.on(
             "request-yjs-state",
-            async (documentId: string) => {
+            async (
+                documentId: string,
+                stateVectorData?: unknown
+            ) => {
                 try {
                     const role = await authorizeDocument(
                         socket,
@@ -822,51 +898,61 @@ export const setupSocket = (httpServer: HttpServer) => {
                         typeof legacyContent === "string" &&
                         legacyContent.length > 0;
 
-                    // If this document needs migration, coordinate clients.
+                    // One-time migration of legacy HTML.
                     if (hasLegacyContent) {
                         const existingClaim =
                             yjsInitializationClaims.get(documentId);
 
-                        // Another socket is already initializing it.
                         if (
                             existingClaim &&
-                            existingClaim.socketId !== socket.id
+                            (
+                                existingClaim.socketId !== socket.id ||
+                                existingClaim.initializing
+                            )
                         ) {
                             socket.emit("yjs-sync", {
                                 documentId,
                                 status: "initializing",
                             });
+
                             return;
                         }
 
-                        // Only an editor or owner can initialize.
                         if (!canEdit(role)) {
                             socket.emit("yjs-sync", {
                                 documentId,
                                 status: "initializing",
                             });
+
                             return;
                         }
 
-                        // Give this socket a time-limited claim.
                         if (!existingClaim) {
-                            const timeout = setTimeout(() => {
+                            const claim: YjsInitializationClaim = {
+                                socketId: socket.id,
+                                timeout: null,
+                                initializing: false,
+                            };
+
+                            claim.timeout = setTimeout(() => {
                                 releaseYjsInitializationClaim(
                                     documentId,
                                     socket.id
                                 );
                             }, 30000);
 
-                            yjsInitializationClaims.set(documentId, {
-                                socketId: socket.id,
-                                timeout,
-                            });
+                            yjsInitializationClaims.set(
+                                documentId,
+                                claim
+                            );
                         }
 
                         socket.emit("yjs-sync", {
                             documentId,
                             status: "ready",
                             state: Y.encodeStateAsUpdate(ydoc),
+                            serverStateVector:
+                                Y.encodeStateVector(ydoc),
                             shouldInitialize: true,
                             legacyContent,
                         });
@@ -874,15 +960,33 @@ export const setupSocket = (httpServer: HttpServer) => {
                         return;
                     }
 
-                    // No legacy migration is required.
+                    // Validate the client's state vector.
+                    const clientStateVector =
+                        toYjsUpdate(stateVectorData);
+
+                    const validStateVector =
+                        clientStateVector &&
+                        clientStateVector.byteLength > 0 &&
+                        clientStateVector.byteLength <= 1024 * 1024
+                            ? clientStateVector
+                            : null;
+
+                    const missingUpdate = validStateVector
+                        ? Y.encodeStateAsUpdate(
+                            ydoc,
+                            validStateVector
+                        )
+                        : Y.encodeStateAsUpdate(ydoc);
+
                     socket.emit("yjs-sync", {
                         documentId,
                         status: "ready",
-                        state: Y.encodeStateAsUpdate(ydoc),
+                        state: missingUpdate,
+                        serverStateVector:
+                            Y.encodeStateVector(ydoc),
                         shouldInitialize: false,
                         legacyContent: null,
                     });
-
                 } catch (error) {
                     console.error(
                         "Error sending Yjs state:",
@@ -897,13 +1001,18 @@ export const setupSocket = (httpServer: HttpServer) => {
             }
         );
 
+        // --------------------------------------------------
+        // INITIALIZE LEGACY DOCUMENT INTO YJS
+        // OWNER / EDITOR ONLY
+        // --------------------------------------------------
+
         socket.on(
             "yjs-initialize",
             async (
                 documentId: string,
                 updateData: unknown
             ) => {
-                let candidate: Y.Doc | null = null;
+                const update = toYjsUpdate(updateData);
 
                 try {
                     const role = await authorizeDocument(
@@ -914,19 +1023,21 @@ export const setupSocket = (httpServer: HttpServer) => {
 
                     if (!role) return;
 
-                    // Verify that this socket owns the initialization claim.
                     const claim =
                         yjsInitializationClaims.get(documentId);
 
-                    if (!claim || claim.socketId !== socket.id) {
+                    if (
+                        !claim ||
+                        claim.socketId !== socket.id ||
+                        claim.initializing
+                    ) {
                         socket.emit(
                             "yjs-error",
                             "You do not own the initialization claim."
                         );
+
                         return;
                     }
-
-                    const update = toYjsUpdate(updateData);
 
                     if (
                         !update ||
@@ -937,43 +1048,76 @@ export const setupSocket = (httpServer: HttpServer) => {
                             "yjs-error",
                             "Invalid initialization data."
                         );
+
                         return;
                     }
 
-                    const ydoc = await getYDocument(documentId);
+                    // Mark initialization active before entering the queue.
+                    // This prevents new updates and claim expiration.
+                    claim.initializing = true;
 
-                    // Build the new state separately before modifying live state.
-                    candidate = new Y.Doc();
+                    if (claim.timeout) {
+                        clearTimeout(claim.timeout);
+                        claim.timeout = null;
+                    }
 
-                    Y.applyUpdate(
-                        candidate,
-                        Y.encodeStateAsUpdate(ydoc)
+                    await runDocumentOperation(
+                        documentId,
+                        async () => {
+                            const currentClaim =
+                                yjsInitializationClaims.get(documentId);
+
+                            if (
+                                !currentClaim ||
+                                currentClaim.socketId !== socket.id
+                            ) {
+                                throw new Error(
+                                    "Initialization claim is no longer valid."
+                                );
+                            }
+
+                            const ydoc =
+                                await getYDocument(documentId);
+
+                            // Build the candidate state without modifying
+                            // the live document.
+                            const candidate = new Y.Doc();
+
+                            try {
+                                Y.applyUpdate(
+                                    candidate,
+                                    Y.encodeStateAsUpdate(ydoc)
+                                );
+
+                                Y.applyUpdate(candidate, update);
+
+                                // Persist the complete candidate snapshot.
+                                await persistYjsState(
+                                    documentId,
+                                    Y.encodeStateAsUpdate(candidate)
+                                );
+
+                                // Only update the live document after persistence.
+                                Y.applyUpdate(
+                                    ydoc,
+                                    update,
+                                    socket.id
+                                );
+
+                                legacyDocumentContent.delete(documentId);
+                            } finally {
+                                candidate.destroy();
+                            }
+                        }
                     );
-
-                    Y.applyUpdate(candidate, update);
-
-                    const state = Buffer.from(
-                        Y.encodeStateAsUpdate(candidate)
-                    );
-
-                    // Persist before publishing the initialized state.
-                    await prisma.document.update({
-                        where: { id: documentId },
-                        data: { yjsState: state },
-                    });
-
-                    // Apply the same update to the live server document.
-                    Y.applyUpdate(ydoc, update, socket.id);
-
-                    legacyDocumentContent.delete(documentId);
 
                     releaseYjsInitializationClaim(
                         documentId,
                         socket.id,
-                        false
+                        false,
+                        true
                     );
 
-                    // Inform other collaborators of the new document state.
                     socket.to(documentId).emit(
                         "yjs-update",
                         documentId,
@@ -988,7 +1132,6 @@ export const setupSocket = (httpServer: HttpServer) => {
                     console.log(
                         `Yjs initialization completed: ${documentId}`
                     );
-
                 } catch (error) {
                     console.error(
                         "Yjs initialization failed:",
@@ -997,15 +1140,15 @@ export const setupSocket = (httpServer: HttpServer) => {
 
                     releaseYjsInitializationClaim(
                         documentId,
-                        socket.id
+                        socket.id,
+                        true,
+                        true
                     );
 
                     socket.emit(
                         "yjs-error",
                         "Unable to initialize collaborative document."
                     );
-                } finally {
-                    candidate?.destroy();
                 }
             }
         );
@@ -1030,14 +1173,6 @@ export const setupSocket = (httpServer: HttpServer) => {
 
                     if (!role) return;
 
-                    if (yjsInitializationClaims.has(documentId)) {
-                        socket.emit(
-                            "yjs-error",
-                            "Document initialization is in progress."
-                        );
-                        return;
-                    }
-
                     const update = toYjsUpdate(updateData);
 
                     if (
@@ -1048,16 +1183,49 @@ export const setupSocket = (httpServer: HttpServer) => {
                         return;
                     }
 
-                    const ydoc = await getYDocument(documentId);
-
-                    // Apply the incoming CRDT update.
-                    Y.applyUpdate(ydoc, update, socket.id);
-
-                    // Broadcast to other collaborators.
-                    socket.to(documentId).emit(
-                        "yjs-update",
+                    // Serialize the mutation and persistence operation.
+                    await runDocumentOperation(
                         documentId,
-                        update
+                        async () => {
+                            // Recheck the initialization claim inside
+                            // the serialized operation.
+                            if (
+                                yjsInitializationClaims.has(documentId)
+                            ) {
+                                socket.emit(
+                                    "yjs-error",
+                                    "Document initialization is in progress."
+                                );
+
+                                return;
+                            }
+
+                            const ydoc =
+                                await getYDocument(documentId);
+
+                            // Apply the CRDT update.
+                            Y.applyUpdate(
+                                ydoc,
+                                update,
+                                socket.id
+                            );
+
+                            // Broadcast the accepted update so connected
+                            // collaborators remain synchronized.
+                            socket.to(documentId).emit(
+                                "yjs-update",
+                                documentId,
+                                update
+                            );
+
+                            // Persist a snapshot of the updated state.
+                            // The update listener also schedules a retry
+                            // through the debounced persistence mechanism.
+                            await persistCurrentYjsState(
+                                documentId,
+                                ydoc
+                            );
+                        }
                     );
                 } catch (error) {
                     console.error(
@@ -1067,7 +1235,7 @@ export const setupSocket = (httpServer: HttpServer) => {
 
                     socket.emit(
                         "yjs-error",
-                        "Unable to apply document update."
+                        "Unable to apply or persist document update."
                     );
                 }
             }

@@ -52,6 +52,7 @@ interface YjsSyncData {
     documentId: string
     status: "ready" | "initializing"
     state?: Uint8Array
+    serverStateVector?: Uint8Array
     shouldInitialize?: boolean
     legacyContent?: string | null
 }
@@ -244,6 +245,7 @@ export const Editor = ({
         collaboratorsRef.current = collaborators
     }, [collaborators])
 
+    
     // Collaborative Yjs + Socket.IO synchronization.
     useEffect(() => {
         if (!socket || !editor) return
@@ -256,7 +258,13 @@ export const Editor = ({
         const requestYjsState = () => {
             if (disposed || !socket.connected) return
 
-            socket.emit("request-yjs-state", documentId)
+            const stateVector = Y.encodeStateVector(doc)
+
+            socket.emit(
+                "request-yjs-state",
+                documentId,
+                stateVector
+            )
         }
 
         const joinDocument = () => {
@@ -294,6 +302,18 @@ export const Editor = ({
             )
         }
 
+        // Handle socket disconnection.
+        const disconnectHandler = (reason: string) => {
+            console.warn(
+                "Socket disconnected. Editor is now read-only:",
+                reason
+            )
+
+            updateSyncStatus(false)
+            isInitializingRef.current = false
+        }
+
+        // Send local Yjs updates only after synchronization.
         const updateHandler = (
             update: Uint8Array,
             origin: unknown
@@ -310,6 +330,7 @@ export const Editor = ({
             socket.emit("yjs-update", documentId, update)
         }
 
+        // Initial synchronization response from the backend.
         const syncHandler = (data: YjsSyncData) => {
             if (disposed || data.documentId !== documentId) {
                 return
@@ -358,6 +379,23 @@ export const Editor = ({
                     return
                 }
 
+                // Calculate updates that exist locally but are missing
+                // from the server's state vector.
+                if (data.serverStateVector) {
+                    const missingLocalUpdate = Y.encodeStateAsUpdate(
+                        doc,
+                        new Uint8Array(data.serverStateVector)
+                    )
+
+                    // Send the missing local updates to the backend.
+                    // The existing yjs-update handler processes them.
+                    socket.emit(
+                        "yjs-update",
+                        documentId,
+                        missingLocalUpdate
+                    )
+                }
+
                 isInitializingRef.current = false
                 updateSyncStatus(true)
 
@@ -372,6 +410,7 @@ export const Editor = ({
             }
         }
 
+        // Apply updates from other collaborators.
         const remoteUpdateHandler = (
             incomingDocumentId: string,
             update: Uint8Array
@@ -397,6 +436,7 @@ export const Editor = ({
             }
         }
 
+        // Re-fetch state after successful initialization.
         const initializedHandler = (payload?: any) => {
             const incomingDocumentId =
                 typeof payload === "string"
@@ -418,6 +458,7 @@ export const Editor = ({
             requestYjsState()
         }
 
+        // Retry after an initialization claim is released.
         const initializationReleasedHandler = () => {
             if (disposed) return
 
@@ -433,7 +474,6 @@ export const Editor = ({
             router.push("/")
         }
 
-        // NEW: Handle errors reported by the Yjs backend.
         const yjsErrorHandler = (message: string) => {
             console.error("Yjs error:", message)
             updateSyncStatus(false)
@@ -455,25 +495,28 @@ export const Editor = ({
             setCollaborators(others)
         }
 
+        // Register listeners before joining.
         doc.on("update", updateHandler)
 
         socket.on("connect", joinDocument)
+        socket.on("disconnect", disconnectHandler)
+
         socket.on("yjs-sync", syncHandler)
         socket.on("yjs-update", remoteUpdateHandler)
         socket.on("yjs-initialized", initializedHandler)
+
         socket.on(
             "yjs-initialization-released",
             initializationReleasedHandler
         )
 
         socket.on("access-denied", accessDeniedHandler)
-
-        // NEW: Register the Yjs error listener.
         socket.on("yjs-error", yjsErrorHandler)
 
         socket.on("receive-ruler", rulerHandler)
         socket.on("presence-update", presenceHandler)
 
+        // Handle a socket that connected before this effect ran.
         if (socket.connected) {
             joinDocument()
         }
@@ -484,17 +527,18 @@ export const Editor = ({
             doc.off("update", updateHandler)
 
             socket.off("connect", joinDocument)
+            socket.off("disconnect", disconnectHandler)
+
             socket.off("yjs-sync", syncHandler)
             socket.off("yjs-update", remoteUpdateHandler)
             socket.off("yjs-initialized", initializedHandler)
+
             socket.off(
                 "yjs-initialization-released",
                 initializationReleasedHandler
             )
 
             socket.off("access-denied", accessDeniedHandler)
-
-            // NEW: Remove the Yjs error listener during cleanup.
             socket.off("yjs-error", yjsErrorHandler)
 
             socket.off("receive-ruler", rulerHandler)
@@ -503,6 +547,7 @@ export const Editor = ({
             updateSyncStatus(false)
         }
     }, [socket, editor, documentId, doc, router])
+
 
     const activeCursorsRef = useRef<Record<string, any>>({})
 
