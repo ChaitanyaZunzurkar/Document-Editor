@@ -32,15 +32,28 @@ import { ThreadExtension } from '@/extensions/threads';
 import { FloatingThreads } from './floating-threads';
 import throttle from 'lodash.throttle'; 
 import { LEFT_MARGIN_DEFAULT, RIGHT_MARGIN_DEFAULT } from '@/constants/margins'
+import Collaboration from '@tiptap/extension-collaboration'
+import * as Y from 'yjs'
 
 interface EditorProps {
     documentId: string;
     userName: string;
     userId: string;
     initialContent?: string;
+    isEditable: boolean;
+    userRole: "OWNER" | "EDITOR" | "VIEWER" | "PUBLIC";
 }
 
-export const Editor = ({ documentId, userName, userId, initialContent }: EditorProps) => {
+const doc = new Y.Doc()
+
+export const Editor = ({
+    documentId,
+    userName,
+    userId,
+    initialContent,
+    isEditable,
+    userRole
+}: EditorProps) => {
     const { setEditor } = useEditorStore();
     const router = useRouter();
     
@@ -88,6 +101,7 @@ export const Editor = ({ documentId, userName, userId, initialContent }: EditorP
     const editor = useEditor({
         content: initialContent || '<p></p>',
         immediatelyRender: false,
+        editable: isEditable,
         onUpdate: ({ transaction, editor }) => {
             setEditor(editor);
             if (transaction.getMeta("remote")) return;
@@ -109,10 +123,12 @@ export const Editor = ({ documentId, userName, userId, initialContent }: EditorP
             setEditor(editor)
 
             const { from } = editor.state.selection
-            socket?.emit("cursor-move", documentId, {
-                id: socket.id,
-                position: from
-            })
+            if (isEditable) {
+                socket?.emit("cursor-move", documentId, {
+                    id: socket.id,
+                    position: from
+                });
+            }
         },
         onCreate({ editor }) { setEditor(editor) },
         onDestroy() { setEditor(null) },
@@ -141,7 +157,10 @@ export const Editor = ({ documentId, userName, userId, initialContent }: EditorP
             Highlight.configure({ multicolor: true }),
             Link.configure({ openOnClick: true, autolink: true, defaultProtocol: "https" }),
             Image,
-            ImageResize.configure({ inline: true })
+            ImageResize.configure({ inline: true }),
+            Collaboration.configure({
+                document: doc, 
+            }),
         ],
     })
 
@@ -306,14 +325,20 @@ export const Editor = ({ documentId, userName, userId, initialContent }: EditorP
                     </div>
 
                     <div 
-                        onMouseDown={() => { isDraggingRulerRef.current = true; }}
-                        onMouseUp={() => { isDraggingRulerRef.current = false; }}
+                        onMouseDown={() => {
+                            if (isEditable) {
+                                isDraggingRulerRef.current = true;
+                            }
+                        }}
+                        onMouseUp={() => {
+                            isDraggingRulerRef.current = false;
+                        }}
                     >
                         <Ruler 
                             leftMargin={leftMargin} 
                             rightMargin={rightMargin} 
-                            setLeftMargin={handleLeftMarginChange} 
-                            setRightMargin={handleRightMarginChange} 
+                            setLeftMargin={isEditable ? handleLeftMarginChange : () => {}}
+                            setRightMargin={isEditable ? handleRightMarginChange : () => {}}
                         /> 
                     </div>
                     

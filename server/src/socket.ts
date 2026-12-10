@@ -1,156 +1,610 @@
-import { Server } from 'socket.io';
-import { Server as HttpServer } from 'http';
+
+import { Server, Socket } from "socket.io";
+import { Server as HttpServer } from "http";
+import { decode } from "next-auth/jwt";
+
 // @ts-ignore - Bypassing strict rootDir check for shared Prisma client
 import { prisma } from "../../src/lib/prisma";
 
-// Helper function to generate an infinite variety of vibrant colors
-const generateRandomColor = () => {
-    const hue = Math.floor(Math.random() * 360); // 0 to 360 degrees on the color wheel
-    // 80% saturation (vibrant), 45% lightness (dark enough to see white text on it)
-    return `hsl(${hue}, 80%, 45%)`; 
+type DocumentRole = "OWNER" | "EDITOR" | "VIEWER" | "PUBLIC";
+
+interface PresenceUser {
+    id: string;
+    dbUserId: string;
+    color: string;
+    name: string;
+    role: DocumentRole;
+}
+
+interface DocumentMargins {
+    left: number;
+    right: number;
+}
+
+const generateRandomColor = (): string => {
+    const hue = Math.floor(Math.random() * 360);
+    return `hsl(${hue}, 80%, 45%)`;
 };
 
 export const setupSocket = (httpServer: HttpServer) => {
+    // In-memory collaboration state.
     const documentVersions = new Map<string, number>();
-    const roomUser = new Map<string, any[]>();
+    const roomUser = new Map<string, PresenceUser[]>();
     const documentSteps = new Map<string, any[]>();
-    const documentMargins = new Map<string, { left: number, right: number }>();
+    const documentMargins = new Map<string, DocumentMargins>();
 
     const io = new Server(httpServer, {
         cors: {
-            origin: process.env.FRONTEND_URL || "https://document-editor-nine.vercel.app",
+            origin:
+                process.env.FRONTEND_URL ||
+                "https://document-editor-nine.vercel.app",
             methods: ["GET", "POST"],
-            credentials: true
+            credentials: true,
         },
-        
-        pingTimeout: 60000, // Wait 60s before closing dead connections
-        pingInterval: 25000 // Check every 25s
-    })
+        pingTimeout: 60000,
+        pingInterval: 25000,
+        maxHttpBufferSize: 12 * 1024 * 1024,
+    });
+
+    // --------------------------------------------------
+    // 1. SOCKET AUTHENTICATION
+    // --------------------------------------------------
+
+    io.use(async (socket, next) => {
+        try {
+            const token = socket.handshake.auth?.token;
+            const secret = process.env.SOCKET_TOKEN_SECRET;
+
+            if (typeof token !== "string" || !secret) {
+                return next(new Error("Authentication required"));
+            }
+
+            const payload = await decode({
+                token,
+                secret,
+                salt: "document-editor-socket",
+            });
+
+            if (
+                !payload ||
+                typeof payload.sub !== "string" ||
+                payload.purpose !== "socket" ||
+                payload.iss !== "document-editor-web" ||
+                payload.aud !== "document-editor-socket"
+            ) {
+                return next(new Error("Invalid authentication token"));
+            }
+
+            // Identity is taken exclusively from the verified token.
+            socket.data.userId = payload.sub;
+            socket.data.userName =
+                typeof payload.name === "string"
+                    ? payload.name
+                    : "Anonymous";
+
+            next();
+        } catch (error) {
+            console.error("Socket authentication failed:", error);
+            next(new Error("Authentication failed"));
+        }
+    });
+
+    // --------------------------------------------------
+    // 2. DATABASE-BACKED DOCUMENT AUTHORIZATION
+    // --------------------------------------------------
+
+    const getDocumentRole = async (
+        documentId: string,
+        userId: string
+    ): Promise<DocumentRole | null> => {
+        const document = await prisma.document.findUnique({
+            where: { id: documentId },
+            select: {
+                ownerId: true,
+                isPublic: true,
+                collaborators: {
+                    where: { userId },
+                    select: { role: true },
+                },
+            },
+        });
+
+        if (!document) {
+            return null;
+        }
+
+        if (document.ownerId === userId) {
+            return "OWNER";
+        }
+
+        const collaborator = document.collaborators[0];
+
+        if (collaborator) {
+            return collaborator.role === "EDITOR"
+                ? "EDITOR"
+                : "VIEWER";
+        }
+
+        if (document.isPublic) {
+            return "PUBLIC";
+        }
+
+        return null;
+    };
+
+    const canEdit = (role: DocumentRole): boolean => {
+        return role === "OWNER" || role === "EDITOR";
+    };
+
+    // --------------------------------------------------
+    // 3. PRESENCE CLEANUP
+    // --------------------------------------------------
+
+    const removePresence = (
+        socket: Socket,
+        documentId: string
+    ) => {
+        const users = roomUser.get(documentId) || [];
+
+        const updatedUsers = users.filter(
+            (user) => user.id !== socket.id
+        );
+
+        if (updatedUsers.length === 0) {
+            roomUser.delete(documentId);
+        } else {
+            roomUser.set(documentId, updatedUsers);
+        }
+
+        io.to(documentId).emit(
+            "presence-update",
+            updatedUsers
+        );
+    };
+
+    const removeFromDocument = async (
+        socket: Socket,
+        documentId: string
+    ) => {
+        await socket.leave(documentId);
+
+        const joinedDocuments: Set<string> =
+            socket.data.joinedDocuments || new Set();
+
+        joinedDocuments.delete(documentId);
+        socket.data.joinedDocuments = joinedDocuments;
+
+        removePresence(socket, documentId);
+    };
+
+    // --------------------------------------------------
+    // 4. RECHECK ACCESS BEFORE EVERY DOCUMENT OPERATION
+    // --------------------------------------------------
+
+    const authorizeDocument = async (
+        socket: Socket,
+        documentId: string,
+        requireEdit = false
+    ): Promise<DocumentRole | null> => {
+        if (
+            typeof documentId !== "string" ||
+            !documentId.trim() ||
+            !socket.rooms.has(documentId)
+        ) {
+            return null;
+        }
+
+        const userId = socket.data.userId;
+
+        if (typeof userId !== "string") {
+            return null;
+        }
+
+        const role = await getDocumentRole(documentId, userId);
+
+        if (!role) {
+            socket.emit(
+                "access-denied",
+                "Your access to this document has been revoked."
+            );
+
+            await removeFromDocument(socket, documentId);
+            return null;
+        }
+
+        if (requireEdit && !canEdit(role)) {
+            socket.emit(
+                "access-denied",
+                "You do not have editing permission."
+            );
+
+            return null;
+        }
+
+        return role;
+    };
+
+    // --------------------------------------------------
+    // 5. CONNECTION
+    // --------------------------------------------------
 
     io.on("connection", (socket) => {
-        console.log(`Connected: ${socket.id}`);
+        console.log(
+            `Authenticated connection: ${socket.id}`
+        );
 
-        socket.on("join-document", async (documentId: string, userName: string, userId: string) => {
+        socket.data.joinedDocuments = new Set<string>();
+
+        // --------------------------------------------------
+        // JOIN DOCUMENT
+        // --------------------------------------------------
+
+        socket.on("join-document", async (documentId: string) => {
             try {
-                // 1. Query database for the document AND its guest list (collaborators)
-                const document = await prisma.document.findUnique({
-                    where: { id: documentId },
-                    include: {
-                        collaborators: true 
-                    }
-                });
+                const userId = socket.data.userId;
+                const userName =
+                    socket.data.userName || "Anonymous";
 
-                // 2. If document doesn't exist, kick them out
-                if (!document) {
-                    console.log(`Access Denied: User ${userId} tried to join invalid room ${documentId}`);
-                    socket.emit("access-denied", "Document not found.");
-                    socket.disconnect();
+                if (
+                    typeof documentId !== "string" ||
+                    !documentId.trim() ||
+                    typeof userId !== "string"
+                ) {
+                    socket.emit(
+                        "access-denied",
+                        "Invalid document access."
+                    );
                     return;
                 }
 
-                const isOwner = document.ownerId === userId;
-                const isCollaborator = document.collaborators.some((collab: any) => collab.userId === userId);
-                
-                // Check if the document has the public flag set to true
-                const isPublic = document.isPublic; 
+                const role = await getDocumentRole(
+                    documentId,
+                    userId
+                );
 
-                // If they are not the owner, not a collaborator, AND the document is restricted, kick them!
-                if (!isOwner && !isCollaborator && !isPublic) {
-                    console.log(`Security Kick: Unauthorized user ${userId} blocked from ${documentId}`);
-                    socket.emit("access-denied", "You do not have permission to view this document.");
-                    socket.disconnect();
+                if (!role) {
+                    socket.emit(
+                        "access-denied",
+                        "You do not have permission to view this document."
+                    );
                     return;
                 }
 
-                // Document exists AND they have permission, let them in
-                socket.join(documentId);
-                const color = generateRandomColor();
-                
-                const user = {
+                // Avoid duplicate presence entries.
+                const joinedDocuments: Set<string> =
+                    socket.data.joinedDocuments;
+
+                if (joinedDocuments.has(documentId)) {
+                    return;
+                }
+
+                await socket.join(documentId);
+                joinedDocuments.add(documentId);
+
+                const user: PresenceUser = {
                     id: socket.id,
-                    dbUserId: userId, // Keep track of their actual database ID
-                    color: color,
-                    name: userName || "Anonymous"
+                    dbUserId: userId,
+                    color: generateRandomColor(),
+                    name: userName,
+                    role,
                 };
 
-                let userInRoom = roomUser.get(documentId) || [];
-                userInRoom.push(user);
-                roomUser.set(documentId, userInRoom);
+                const users = roomUser.get(documentId) || [];
 
-                io.to(documentId).emit("presence-update", userInRoom);
-                console.log(`${user.name} joined ${documentId} with color ${color}`);
+                users.push(user);
+                roomUser.set(documentId, users);
 
+                io.to(documentId).emit(
+                    "presence-update",
+                    users
+                );
+
+                console.log(
+                    `${userName} joined ${documentId} as ${role}`
+                );
             } catch (error) {
-                console.error("Database error during join:", error);
-                socket.emit("access-denied", "Server error verifying access.");
-                socket.disconnect();
+                console.error(
+                    "Error joining document:",
+                    error
+                );
+
+                socket.emit(
+                    "access-denied",
+                    "Server error verifying document access."
+                );
             }
         });
 
-        socket.on("send-changes", (documentId: string, data: any) => {
-            let version = documentVersions.get(documentId) || 0;
-            
-            version++;
-            documentVersions.set(documentId, version);
+        // --------------------------------------------------
+        // SEND DOCUMENT CHANGES
+        // OWNER / EDITOR ONLY
+        // --------------------------------------------------
 
-            // Save the incoming steps to our Ledger
-            let history = documentSteps.get(documentId) || [];
-            history.push(...data); // Add the new steps to the end of the array
-            documentSteps.set(documentId, history);
+        socket.on(
+            "send-changes",
+            async (documentId: string, data: unknown) => {
+                try {
+                    const role = await authorizeDocument(
+                        socket,
+                        documentId,
+                        true
+                    );
 
-            socket.to(documentId).emit("receive-changes", data, version);
-            
-            console.log(`Room: ${documentId} | New Version: ${version}`);
-        });
+                    if (!role) {
+                        return;
+                    }
 
-        socket.on("request-document", (documentId: string) => {
-            const history = documentSteps.get(documentId) || [];
-            socket.emit("load-document", history);
+                    if (
+                        !Array.isArray(data) ||
+                        data.length === 0 ||
+                        data.length > 100
+                    ) {
+                        return;
+                    }
 
-            const currentMargins = documentMargins.get(documentId);
-            if (currentMargins) {
-                socket.emit("receive-ruler", currentMargins);
+                    // Only accept JSON-like ProseMirror step objects.
+                    if (
+                        data.some(
+                            (step) =>
+                                !step ||
+                                typeof step !== "object" ||
+                                Array.isArray(step)
+                        )
+                    ) {
+                        return;
+                    }
+
+                    const serialized = JSON.stringify(data);
+
+                    if (serialized.length > 500_000) {
+                        return;
+                    }
+
+                    let version =
+                        documentVersions.get(documentId) || 0;
+
+                    version++;
+
+                    documentVersions.set(documentId, version);
+
+                    const history =
+                        documentSteps.get(documentId) || [];
+
+                    history.push(...data);
+                    documentSteps.set(documentId, history);
+
+                    socket.to(documentId).emit(
+                        "receive-changes",
+                        data,
+                        version
+                    );
+
+                    console.log(
+                        `Room: ${documentId} | Version: ${version}`
+                    );
+                } catch (error) {
+                    console.error(
+                        "Error processing document changes:",
+                        error
+                    );
+                }
             }
-        });
+        );
 
-        // Fast-pass relay for live cursor movements
-        socket.on("cursor-move", (documentId: string, cursorData: any) => {
-            // Instantly bounce the cursor position to everyone else in the room
-            socket.to(documentId).emit("receive-cursor", cursorData);
-        });
+        // --------------------------------------------------
+        // REQUEST DOCUMENT HISTORY
+        // ALL AUTHORIZED USERS
+        // --------------------------------------------------
 
-        socket.on("ruler-move", (documentId: string, margins: { left: number, right: number }) => {
-            documentMargins.set(documentId, margins);
-            socket.to(documentId).emit("receive-ruler", margins);
-        });
+        socket.on(
+            "request-document",
+            async (documentId: string) => {
+                try {
+                    const role = await authorizeDocument(
+                        socket,
+                        documentId
+                    );
 
-        socket.on("save-document", async (documentId: string, content: string) => {
-            try {
-                await prisma.document.update({
-                    where: { id: documentId },
-                    // Convert the string to a Buffer for the Postgres Bytes column
-                    data: { content: Buffer.from(content, 'utf-8') } 
-                });
+                    if (!role) {
+                        return;
+                    }
 
-                console.log(`Successfully saved snapshot for ${documentId} to PostgreSQL`);
-            } catch (error) {
-                console.error("Failed to save to database:", error);
+                    const history =
+                        documentSteps.get(documentId) || [];
+
+                    socket.emit("load-document", history);
+
+                    const currentMargins =
+                        documentMargins.get(documentId);
+
+                    if (currentMargins) {
+                        socket.emit(
+                            "receive-ruler",
+                            currentMargins
+                        );
+                    }
+                } catch (error) {
+                    console.error(
+                        "Error loading document history:",
+                        error
+                    );
+                }
             }
-        });
+        );
+
+        // --------------------------------------------------
+        // LIVE CURSOR MOVEMENT
+        // ALL AUTHORIZED USERS
+        // --------------------------------------------------
+
+        socket.on(
+            "cursor-move",
+            async (
+                documentId: string,
+                cursorData: unknown
+            ) => {
+                try {
+                    const role = await authorizeDocument(
+                        socket,
+                        documentId
+                    );
+
+                    if (
+                        !role ||
+                        !cursorData ||
+                        typeof cursorData !== "object" ||
+                        Array.isArray(cursorData)
+                    ) {
+                        return;
+                    }
+
+                    const user = (
+                        roomUser.get(documentId) || []
+                    ).find((item) => item.id === socket.id);
+
+                    if (!user) {
+                        return;
+                    }
+
+                    // Override identity fields to prevent impersonation.
+                    const safeCursorData = {
+                        ...(cursorData as Record<string, unknown>),
+                        userId: socket.data.userId,
+                        userName: socket.data.userName,
+                        name: socket.data.userName,
+                        color: user.color,
+                        socketId: socket.id,
+                    };
+
+                    socket.to(documentId).emit(
+                        "receive-cursor",
+                        safeCursorData
+                    );
+                } catch (error) {
+                    console.error(
+                        "Error relaying cursor:",
+                        error
+                    );
+                }
+            }
+        );
+
+        // --------------------------------------------------
+        // RULER MOVEMENT
+        // OWNER / EDITOR ONLY
+        // --------------------------------------------------
+
+        socket.on(
+            "ruler-move",
+            async (
+                documentId: string,
+                margins: DocumentMargins
+            ) => {
+                try {
+                    const role = await authorizeDocument(
+                        socket,
+                        documentId,
+                        true
+                    );
+
+                    if (
+                        !role ||
+                        !margins ||
+                        !Number.isFinite(margins.left) ||
+                        !Number.isFinite(margins.right) ||
+                        margins.left < 0 ||
+                        margins.right < 0 ||
+                        margins.left > 10000 ||
+                        margins.right > 10000
+                    ) {
+                        return;
+                    }
+
+                    documentMargins.set(documentId, margins);
+
+                    socket.to(documentId).emit(
+                        "receive-ruler",
+                        margins
+                    );
+                } catch (error) {
+                    console.error(
+                        "Error updating ruler:",
+                        error
+                    );
+                }
+            }
+        );
+
+        // --------------------------------------------------
+        // SAVE DOCUMENT SNAPSHOT
+        // OWNER / EDITOR ONLY
+        // --------------------------------------------------
+
+        socket.on(
+            "save-document",
+            async (
+                documentId: string,
+                content: string
+            ) => {
+                try {
+                    const role = await authorizeDocument(
+                        socket,
+                        documentId,
+                        true
+                    );
+
+                    if (
+                        !role ||
+                        typeof content !== "string" ||
+                        Buffer.byteLength(content, "utf-8") >
+                            10 * 1024 * 1024
+                    ) {
+                        return;
+                    }
+
+                    await prisma.document.update({
+                        where: {
+                            id: documentId,
+                        },
+                        data: {
+                            content: Buffer.from(
+                                content,
+                                "utf-8"
+                            ),
+                        },
+                    });
+
+                    console.log(
+                        `Successfully saved snapshot for ${documentId}`
+                    );
+                } catch (error) {
+                    console.error(
+                        "Failed to save document:",
+                        error
+                    );
+                }
+            }
+        );
+
+        // --------------------------------------------------
+        // DISCONNECT
+        // --------------------------------------------------
 
         socket.on("disconnect", () => {
-            console.log(`Disconnected: ${socket.id}`);
+            console.log(
+                `Disconnected: ${socket.id}`
+            );
 
-            roomUser.forEach((user, documentId) => {
-                const updatedUsers = user.filter((u) => u.id != socket.id)
+            const joinedDocuments: Set<string> =
+                socket.data.joinedDocuments || new Set();
 
-                if(updatedUsers.length === 0) {
-                    roomUser.delete(documentId)
-                } else {
-                    roomUser.set(documentId, updatedUsers)
-                    io.to(documentId).emit("presence-update", updatedUsers)
-                }
-            })
-        })
-    })
-}
+            for (const documentId of joinedDocuments) {
+                removePresence(socket, documentId);
+            }
+
+            joinedDocuments.clear();
+        });
+    });
+
+    return io;
+};

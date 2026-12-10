@@ -44,14 +44,27 @@ import { useState, useTransition } from "react";
 import { RenameDialog } from "@/components/ui/rename-dialog";
 import { cn } from "@/lib/utils";
 
-export const Navbar = ({ initialData }: { initialData: any }) => {
+interface NavbarProps {
+    initialData: any;
+    currentUserId: string | null;
+}
+
+export const Navbar = ({ initialData, currentUserId }: NavbarProps) => {
     const [isRenameOpen, setIsRenameOpen] = useState(false);
     const [isPending, startTransition] = useTransition();
     const { editor } = useEditorStore();
     const router = useRouter();
 
     if (!initialData) return null;
-    const isOwner = initialData.ownerId === initialData.owner.id;
+    const isOwner = currentUserId === initialData.ownerId;
+
+    const isEditor = initialData.collaborators?.some(
+        (collaborator: any) =>
+            collaborator.userId === currentUserId &&
+            collaborator.role === "EDITOR"
+    );
+
+    const canEdit = isOwner || isEditor;
 
     const insertTable = ({ rows, cols} : { rows: number, cols: number}) => {
         editor
@@ -157,7 +170,10 @@ export const Navbar = ({ initialData }: { initialData: any }) => {
                     <Image src='/logo.svg' alt="Logo" width={36} height={36} />
                 </Link>
                 <div className="flex flex-col">
-                    <DocumentInput initialTitle={initialData.title} />
+                    <DocumentInput
+                        initialTitle={initialData.title}
+                        canRename={isOwner}
+                    />
                     <div className="flex">
                         <Menubar className="border-none bg-transparent shadow-none h-auto p-0">
                             <MenubarMenu>
@@ -197,23 +213,29 @@ export const Navbar = ({ initialData }: { initialData: any }) => {
                                         <FilePlusIcon className="size-4 mr-2" />
                                         New Document
                                     </MenubarItem>
-                                    <MenubarSeparator />
-                                    <MenubarItem onClick={() => setIsRenameOpen(true)}>
-                                        <FilePenIcon className="size-4 mr-2" />
-                                        Rename
-                                    </MenubarItem>
 
-                                    <MenubarItem 
-                                        disabled={!isOwner}
-                                        onClick={onRemove} 
-                                        className={cn(
-                                            "text-red-600 focus:text-red-600",
-                                            !isOwner && "opacity-50 cursor-not-allowed"
+                                    <MenubarSeparator />
+                                        {isOwner && (
+                                            <MenubarItem onClick={() => setIsRenameOpen(true)}>
+                                                <FilePenIcon className="size-4 mr-2" />
+                                                Rename
+                                            </MenubarItem>
                                         )}
-                                    >
-                                        <TrashIcon className="size-4 mr-2" />
-                                        Remove
-                                    </MenubarItem>
+
+                                    {isOwner && (
+                                        <MenubarItem 
+                                            disabled={!isOwner}
+                                            onClick={onRemove} 
+                                            className={cn(
+                                                "text-red-600 focus:text-red-600",
+                                                !isOwner && "opacity-50 cursor-not-allowed"
+                                            )}
+                                        >
+                                            <TrashIcon className="size-4 mr-2" />
+                                            Remove
+                                        </MenubarItem>
+                                    )}
+
                                     <MenubarSeparator />
                                     <MenubarItem onClick={() => window.print()}>
                                         <PrinterIcon className="size-4 mr-2" />
@@ -311,15 +333,17 @@ export const Navbar = ({ initialData }: { initialData: any }) => {
             </div>
 
             <div className="flex items-center gap-x-2">
-                <AddCollaborators 
-                    documentId={initialData.id}
-                    title={initialData.title}
-                    initialCollaborators={initialData.collaborators}
-                    ownerId={initialData.owner.id}
-                    initialIsPublic={initialData.isPublic} 
-                    currentUserName={initialData.owner.name} 
-                    currentUserEmail={initialData.owner.email}                
-                />
+                {isOwner && (
+                    <AddCollaborators 
+                        documentId={initialData.id}
+                        title={initialData.title}
+                        initialCollaborators={initialData.collaborators}
+                        ownerId={initialData.owner.id}
+                        initialIsPublic={initialData.isPublic} 
+                        currentUserName={initialData.owner.name} 
+                        currentUserEmail={initialData.owner.email}                
+                    />
+                )}
             </div>
 
             <RenameDialog

@@ -1,19 +1,23 @@
+
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
 import { NextResponse } from "next/server";
 
 export async function GET(req: Request) {
     try {
-        const limit = 5;
         const session = await auth();
-        const { searchParams } = new URL(req.url);
-        const title = searchParams.get("title") || "";
 
         if (!session?.user?.id) {
-            return new NextResponse("Unauthorized", { status: 401 });
+            return NextResponse.json(
+                { message: "Unauthorized" },
+                { status: 401 }
+            );
         }
 
-        if (!title.trim()) {
+        const { searchParams } = new URL(req.url);
+        const title = (searchParams.get("title") || "").trim();
+
+        if (!title) {
             return NextResponse.json([]);
         }
 
@@ -25,33 +29,44 @@ export async function GET(req: Request) {
                             { ownerId: session.user.id },
                             {
                                 collaborators: {
-                                    some: { userId: session.user.id }
-                                }
-                            }
+                                    some: {
+                                        userId: session.user.id,
+                                    },
+                                },
+                            },
                         ],
                     },
                     {
                         title: {
                             contains: title,
-                            mode: 'insensitive'
+                            mode: "insensitive",
                         },
-                    }
+                    },
                 ],
-            }, 
-            take: limit,
-            orderBy: { updatedAt: "desc" },
+            },
+            take: 5,
+            orderBy: {
+                updatedAt: "desc",
+            },
             select: {
                 id: true,
                 title: true,
                 owner: {
-                    select: { name: true }
-                }
-            }
-        }); 
+                    select: {
+                        name: true,
+                    },
+                },
+            },
+        });
 
         return NextResponse.json(documents);
+
     } catch (error) {
-        console.error("Fail to search documents", error);
-        return new NextResponse("Internal Error", { status: 500 });
+        console.error("Failed to search documents:", error);
+
+        return NextResponse.json(
+            { message: "Failed to search documents" },
+            { status: 500 }
+        );
     }
 }

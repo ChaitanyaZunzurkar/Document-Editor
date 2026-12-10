@@ -1,40 +1,64 @@
-import { auth } from "@/auth"
-import  { prisma } from "@/lib/prisma"
-import { NextRequest, NextResponse } from "next/server"
+import { auth } from "@/auth";
+import { prisma } from "@/lib/prisma";
+import { NextResponse } from "next/server";
 
-
-// update title of the document 
 export async function PATCH(
     req: Request,
     { params }: { params: Promise<{ documentId: string }> }
 ) {
-    const session = await auth();
-    const { documentId } = await params
-    const { title } = await req.json()
-
-    if(!session?.user?.id) {
-        return new NextResponse("Unauthorized", { status: 401 })
-    }
-
-    if (!title || title.trim().length === 0) {
-        return new NextResponse("Title is required", { status: 400 });
-    }
-
     try {
-        const updatedDocs = await prisma.document.update({
+        const session = await auth();
+
+        if (!session?.user?.id) {
+            return NextResponse.json(
+                { message: "Unauthorized" },
+                { status: 401 }
+            );
+        }
+
+        const { documentId } = await params;
+        const body = await req.json();
+        const title = body?.title;
+
+        if (typeof title !== "string" || title.trim().length === 0) {
+            return NextResponse.json(
+                { message: "A valid title is required" },
+                { status: 400 }
+            );
+        }
+
+        // Verify ownership. Editors and viewers cannot rename documents.
+        const document = await prisma.document.findFirst({
             where: {
                 id: documentId,
-                ownerId: session?.user?.id
+                ownerId: session.user.id,
+            },
+        });
+
+        if (!document) {
+            return NextResponse.json(
+                { message: "Document not found or you do not have permission to rename it" },
+                { status: 404 }
+            );
+        }
+
+        const updatedDocument = await prisma.document.update({
+            where: {
+                id: documentId,
             },
             data: {
-                title: title
-            }
-        })
+                title: title.trim(),
+            },
+        });
 
-        return NextResponse.json(updatedDocs)
-    } catch (error: any) {
-        console.log(error, "update failed")
-        return new NextResponse("Fail to update document", { status: 500 });
+        return NextResponse.json(updatedDocument);
+
+    } catch (error) {
+        console.error("Document title update failed:", error);
+
+        return NextResponse.json(
+            { message: "Failed to update document" },
+            { status: 500 }
+        );
     }
 }
-

@@ -8,9 +8,10 @@ import { toast } from 'sonner';
 
 interface DocumentInputProps {
     initialTitle: string;
+    canRename: boolean;
 }
 
-export const DocumentInput = ({ initialTitle }: DocumentInputProps) => {
+export const DocumentInput = ({ initialTitle, canRename }: DocumentInputProps) => {
     const params = useParams();
     const documentId = params.documentId as string;
     
@@ -22,6 +23,8 @@ export const DocumentInput = ({ initialTitle }: DocumentInputProps) => {
     }, [initialTitle]);
 
     const handleSave = async () => {
+        if (!canRename) return;
+
         const trimmedTitle = title.trim();
         if (!trimmedTitle || trimmedTitle === initialTitle) {
             setTitle(initialTitle || "Untitled Document");
@@ -53,18 +56,20 @@ export const DocumentInput = ({ initialTitle }: DocumentInputProps) => {
                 <Input
                     type="text"
                     value={title}
-                    disabled={isSaving}
+                    disabled={!canRename || isSaving}
+                    readOnly={!canRename}
                     onChange={(e) => setTitle(e.target.value)}
                     onBlur={handleSave}
-                    className="
-                        h-8 px-2 text-lg font-medium text-slate-900 
+                    className={`
+                        h-8 px-2 text-lg font-medium text-slate-900
                         bg-transparent border-transparent shadow-none
-                        cursor-text transition-colors rounded-sm
-                        hover:bg-slate-100 hover:border-transparent
-                        focus:bg-white focus:border-blue-500 focus:shadow-sm
+                        transition-colors rounded-sm
+                        ${canRename
+                            ? "cursor-text hover:bg-slate-100 focus:bg-white focus:border-blue-500 focus:shadow-sm"
+                            : "cursor-default"}
                         focus-visible:ring-0 focus-visible:ring-offset-0
                         max-w-[150px] sm:max-w-[250px] md:max-w-[400px] truncate
-                    "
+                    `}
                 />
                 <button type="submit" className="hidden">Save</button>
             </form>

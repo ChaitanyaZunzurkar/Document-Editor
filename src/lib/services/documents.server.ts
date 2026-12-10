@@ -1,3 +1,4 @@
+
 import 'server-only';
 import { prisma } from '@/lib/prisma';
 import { auth } from '@/auth';
@@ -6,26 +7,30 @@ export const getDocumentByIdServer = async (id: string) => {
     const session = await auth();
     const userId = session?.user?.id;
 
-    return await prisma.document.findFirst({
+    const document = await prisma.document.findFirst({
         where: {
             id,
             OR: [
                 { isPublic: true },
                 ...(userId ? [
-                    { ownerId: userId },       
-                    { collaborators: {
-                        some: { userId: userId }
-                    }}
+                    { ownerId: userId },
+                    {
+                        collaborators: {
+                            some: { userId }
+                        }
+                    }
                 ] : [])
             ]
         },
         include: {
-            owner: true,
             collaborators: {
-                include: {
-                    user: true
+                select: {
+                    userId: true,
+                    role: true
                 }
             }
         }
     });
+
+    return document;
 };

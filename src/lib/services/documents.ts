@@ -56,7 +56,7 @@ export const updateDocument = async(id: string, title: string) => {
 
     if(!res.ok) {
         const error = await res.json().catch(() => ({}));
-        throw new Error(error.message || "Failed to delete documents.")
+        throw new Error(error.message || "Failed to update document.")
     }
 
     return await res.json()
@@ -65,7 +65,7 @@ export const updateDocument = async(id: string, title: string) => {
 export const addCollaborator = async (
     documentId: string, 
     emails: string[], 
-    role: string = "VIEWER",
+    role: "VIEWER" | "EDITOR" = "VIEWER",
     inviterName: string,   
     inviterEmail: string   
 ) => {
