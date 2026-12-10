@@ -62,7 +62,7 @@ export const AddCollaborators = ({
     currentUserEmail
 }: AddCollaboratorsProps) => {
   const [inputValue, setInputValue] = useState("");
-  const [role, setRole] = useState("VIEWER"); 
+  const [role, setRole] = useState<"VIEWER" | "EDITOR">("VIEWER"); 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isRemoving, setIsRemoving] = useState<string | null>(null); // Track which user is being deleted
   const [collaborators, setCollaborators] = useState(initialCollaborators);
@@ -179,7 +179,11 @@ export const AddCollaborators = ({
                     disabled={isSubmitting}
                     className="flex-1 bg-[#F1F3F4] border-none focus-visible:ring-1"
                 />
-                <Select value={role} onValueChange={setRole} disabled={isSubmitting}>
+                <Select
+                  value={role}
+                  onValueChange={(value) => setRole(value as "VIEWER" | "EDITOR")}
+                  disabled={isSubmitting}
+                >
                   <SelectTrigger className="w-[110px] bg-[#F1F3F4] border-none">
                     <SelectValue placeholder="Role" />
                   </SelectTrigger>

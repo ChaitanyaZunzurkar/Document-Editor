@@ -1,4 +1,3 @@
-
 import { useEffect, useState } from "react";
 import { io, Socket } from "socket.io-client";
 
@@ -18,8 +17,11 @@ export const useSocket = (
             autoConnect: false,
             transports: ["websocket", "polling"],
             reconnection: true,
+            reconnectionAttempts: Infinity,
+            reconnectionDelay: 1000,
+            reconnectionDelayMax: 5000,
 
-            // Fetch a fresh token for every connection attempt.
+            // Fetch a fresh authentication token on every connection.
             auth: (callback) => {
                 fetch("/api/socket-token", {
                     method: "POST",
@@ -28,38 +30,62 @@ export const useSocket = (
                 })
                     .then(async (response) => {
                         if (!response.ok) {
-                            throw new Error("Socket authentication failed");
+                            throw new Error(
+                                "Socket authentication failed"
+                            );
                         }
 
                         const { token } = await response.json();
 
+                        if (typeof token !== "string") {
+                            throw new Error("Invalid socket token");
+                        }
+
                         callback({ token });
                     })
                     .catch((error) => {
-                        console.error("Socket token error:", error);
+                        console.error(
+                            "Socket token error:",
+                            error
+                        );
+
                         callback({});
                     });
             },
         });
 
         newSocket.on("connect", () => {
-            console.log("Socket connected:", newSocket.id);
+            console.log(
+                "Socket connected:",
+                newSocket.id,
+                "Document:",
+                documentId
+            );
+        });
 
-            newSocket.emit("join-document", documentId);
+        newSocket.on("disconnect", (reason) => {
+            console.log("Socket disconnected:", reason);
         });
 
         newSocket.on("connect_error", (error) => {
-            console.error("Socket connection error:", error.message);
+            console.error(
+                "Socket connection error:",
+                error.message
+            );
         });
 
         newSocket.on("access-denied", (message) => {
-            console.error("Document access denied:", message);
+            console.error(
+                "Document access denied:",
+                message
+            );
         });
 
         setSocket(newSocket);
         newSocket.connect();
 
         return () => {
+            newSocket.removeAllListeners();
             newSocket.disconnect();
             setSocket(null);
         };

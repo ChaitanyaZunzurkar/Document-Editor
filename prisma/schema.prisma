@@ -32,6 +32,7 @@ model Document {
   id            String         @id @default(cuid())
   title         String         @default("Untitled Document")
   content       Bytes?
+  yjsState      Bytes?
   ownerId       String
   owner         User           @relation("DocumentOwner", fields: [ownerId], references: [id], onDelete: Cascade)
   collaborators Collaborator[]

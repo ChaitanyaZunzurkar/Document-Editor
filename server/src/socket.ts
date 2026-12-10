@@ -1,7 +1,7 @@
-
 import { Server, Socket } from "socket.io";
 import { Server as HttpServer } from "http";
 import { decode } from "next-auth/jwt";
+import * as Y from "yjs";
 
 // @ts-ignore - Bypassing strict rootDir check for shared Prisma client
 import { prisma } from "../../src/lib/prisma";
@@ -33,6 +33,151 @@ export const setupSocket = (httpServer: HttpServer) => {
     const documentSteps = new Map<string, any[]>();
     const documentMargins = new Map<string, DocumentMargins>();
 
+    // Yjs document instances, one per document.
+    const yDocuments = new Map<string, Y.Doc>();
+
+    // Prevent multiple simultaneous database loads for the same document.
+    const yDocumentLoading = new Map<string, Promise<Y.Doc>>();
+
+    // Debounced database persistence timers.
+    const yPersistenceTimers = new Map<
+        string,
+        ReturnType<typeof setTimeout>
+    >();
+
+    const legacyDocumentContent = new Map<string, string | null>();
+
+    // Ensures only one client initializes a legacy document.
+    interface YjsInitializationClaim {
+        socketId: string;
+        timeout: ReturnType<typeof setTimeout>;
+    }
+
+    const yjsInitializationClaims = new Map<
+        string,
+        YjsInitializationClaim
+    >();
+
+    const getYDocument = async (
+        documentId: string
+    ): Promise<Y.Doc> => {
+        const existing = yDocuments.get(documentId);
+
+        if (existing) {
+            return existing;
+        }
+
+        const loading = yDocumentLoading.get(documentId);
+
+        if (loading) {
+            return loading;
+        }
+
+        const loadPromise = (async () => {
+            const document = await prisma.document.findUnique({
+                where: { id: documentId },
+                select: {
+                    yjsState: true,
+                    content: true,
+                },
+            });
+
+            if (!document) {
+                throw new Error("Document not found");
+            }
+
+            const ydoc = new Y.Doc();
+
+            // Preserve legacy HTML for one-time Yjs initialization.
+            if (!document.yjsState) {
+                legacyDocumentContent.set(
+                    documentId,
+                    document.content
+                        ? Buffer.from(document.content).toString("utf-8")
+                        : null
+                );
+            }
+
+            // Restore the persisted Yjs state.
+            if (document.yjsState) {
+                Y.applyUpdate(
+                    ydoc,
+                    new Uint8Array(document.yjsState)
+                );
+            }
+
+            ydoc.on("update", () => {
+                scheduleYjsPersistence(documentId, ydoc);
+            });
+
+            yDocuments.set(documentId, ydoc);
+
+            return ydoc;
+        })();
+
+        yDocumentLoading.set(documentId, loadPromise);
+
+        try {
+            return await loadPromise;
+        } finally {
+            yDocumentLoading.delete(documentId);
+        }
+    };
+
+    const scheduleYjsPersistence = (
+        documentId: string,
+        ydoc: Y.Doc
+    ) => {
+        const existingTimer =
+            yPersistenceTimers.get(documentId);
+
+        if (existingTimer) {
+            clearTimeout(existingTimer);
+        }
+
+        const timer = setTimeout(async () => {
+            yPersistenceTimers.delete(documentId);
+
+            try {
+                const state = Buffer.from(
+                    Y.encodeStateAsUpdate(ydoc)
+                );
+
+                await prisma.document.update({
+                    where: { id: documentId },
+                    data: {
+                        yjsState: state,
+                    },
+                });
+
+                console.log(
+                    `Yjs state persisted: ${documentId}`
+                );
+            } catch (error) {
+                console.error(
+                    `Yjs persistence failed: ${documentId}`,
+                    error
+                );
+            }
+        }, 500);
+
+        yPersistenceTimers.set(documentId, timer);
+    };
+
+    const toYjsUpdate = (
+        data: unknown
+    ): Uint8Array | null => {
+        if (data instanceof Uint8Array) {
+            return new Uint8Array(data);
+        }
+
+        if (data instanceof ArrayBuffer) {
+            return new Uint8Array(data);
+        }
+
+        return null;
+    };
+
     const io = new Server(httpServer, {
         cors: {
             origin:
@@ -45,6 +190,28 @@ export const setupSocket = (httpServer: HttpServer) => {
         pingInterval: 25000,
         maxHttpBufferSize: 12 * 1024 * 1024,
     });
+
+    const releaseYjsInitializationClaim = (
+        documentId: string,
+        socketId: string,
+        notify = true
+    ) => {
+        const claim = yjsInitializationClaims.get(documentId);
+
+        if (!claim || claim.socketId !== socketId) {
+            return;
+        }
+
+        clearTimeout(claim.timeout);
+        yjsInitializationClaims.delete(documentId);
+
+        if (notify) {
+            io.to(documentId).emit(
+                "yjs-initialization-released",
+                documentId
+            );
+        }
+    };
 
     // --------------------------------------------------
     // 1. SOCKET AUTHENTICATION
@@ -239,81 +406,101 @@ export const setupSocket = (httpServer: HttpServer) => {
         // JOIN DOCUMENT
         // --------------------------------------------------
 
-        socket.on("join-document", async (documentId: string) => {
-            try {
-                const userId = socket.data.userId;
-                const userName =
-                    socket.data.userName || "Anonymous";
+        socket.on(
+            "join-document",
+            async (
+                documentId: string,
+                callback?: (result: { ok: boolean; message?: string }) => void
+            ) => {
+                try {
+                    const userId = socket.data.userId;
+                    const userName =
+                        socket.data.userName || "Anonymous";
 
-                if (
-                    typeof documentId !== "string" ||
-                    !documentId.trim() ||
-                    typeof userId !== "string"
-                ) {
+                    if (
+                        typeof documentId !== "string" ||
+                        !documentId.trim() ||
+                        typeof userId !== "string"
+                    ) {
+                        socket.emit(
+                            "access-denied",
+                            "Invalid document access."
+                        );
+
+                        callback?.({
+                            ok: false,
+                            message: "Invalid document access."
+                        });
+                        
+                        return;
+                    }
+
+                    const role = await getDocumentRole(
+                        documentId,
+                        userId
+                    );
+
+                    if (!role) {
+                        socket.emit(
+                            "access-denied",
+                            "You do not have permission to view this document."
+                        );
+
+                        callback?.({
+                            ok: false,
+                            message: "You do not have permission."
+                        });
+                        return;
+                    }
+
+                    // Avoid duplicate presence entries.
+                    const joinedDocuments: Set<string> =
+                        socket.data.joinedDocuments;
+
+                    if (joinedDocuments.has(documentId)) {
+                        callback?.({ ok: true });
+                        return;
+                    }
+
+                    await socket.join(documentId);
+                    joinedDocuments.add(documentId);
+
+                    const user: PresenceUser = {
+                        id: socket.id,
+                        dbUserId: userId,
+                        color: generateRandomColor(),
+                        name: userName,
+                        role,
+                    };
+
+                    const users = roomUser.get(documentId) || [];
+
+                    users.push(user);
+                    roomUser.set(documentId, users);
+
+                    io.to(documentId).emit("presence-update", users);
+                    console.log(`${userName} joined ${documentId} as ${role}`);
+
+                    socket.emit("document-joined", documentId);
+
+                    callback?.({ ok: true });
+                } catch (error) {
+                    console.error(
+                        "Error joining document:",
+                        error
+                    );
+
                     socket.emit(
                         "access-denied",
-                        "Invalid document access."
+                        "Server error verifying document access."
                     );
-                    return;
+
+                    callback?.({
+                        ok: false,
+                        message: "Server error verifying document access."
+                    });
                 }
-
-                const role = await getDocumentRole(
-                    documentId,
-                    userId
-                );
-
-                if (!role) {
-                    socket.emit(
-                        "access-denied",
-                        "You do not have permission to view this document."
-                    );
-                    return;
-                }
-
-                // Avoid duplicate presence entries.
-                const joinedDocuments: Set<string> =
-                    socket.data.joinedDocuments;
-
-                if (joinedDocuments.has(documentId)) {
-                    return;
-                }
-
-                await socket.join(documentId);
-                joinedDocuments.add(documentId);
-
-                const user: PresenceUser = {
-                    id: socket.id,
-                    dbUserId: userId,
-                    color: generateRandomColor(),
-                    name: userName,
-                    role,
-                };
-
-                const users = roomUser.get(documentId) || [];
-
-                users.push(user);
-                roomUser.set(documentId, users);
-
-                io.to(documentId).emit(
-                    "presence-update",
-                    users
-                );
-
-                console.log(
-                    `${userName} joined ${documentId} as ${role}`
-                );
-            } catch (error) {
-                console.error(
-                    "Error joining document:",
-                    error
-                );
-
-                socket.emit(
-                    "access-denied",
-                    "Server error verifying document access."
-                );
-            }
-        });
+            });
 
         // --------------------------------------------------
         // SEND DOCUMENT CHANGES
@@ -600,10 +787,291 @@ export const setupSocket = (httpServer: HttpServer) => {
 
             for (const documentId of joinedDocuments) {
                 removePresence(socket, documentId);
+
+                releaseYjsInitializationClaim(
+                    documentId,
+                    socket.id
+                );
             }
 
             joinedDocuments.clear();
         });
+
+        // --------------------------------------------------
+        // REQUEST INITIAL YJS STATE
+        // ALL AUTHORIZED USERS
+        // --------------------------------------------------
+
+        socket.on(
+            "request-yjs-state",
+            async (documentId: string) => {
+                try {
+                    const role = await authorizeDocument(
+                        socket,
+                        documentId
+                    );
+
+                    if (!role) return;
+
+                    const ydoc = await getYDocument(documentId);
+
+                    const legacyContent =
+                        legacyDocumentContent.get(documentId);
+
+                    const hasLegacyContent =
+                        typeof legacyContent === "string" &&
+                        legacyContent.length > 0;
+
+                    // If this document needs migration, coordinate clients.
+                    if (hasLegacyContent) {
+                        const existingClaim =
+                            yjsInitializationClaims.get(documentId);
+
+                        // Another socket is already initializing it.
+                        if (
+                            existingClaim &&
+                            existingClaim.socketId !== socket.id
+                        ) {
+                            socket.emit("yjs-sync", {
+                                documentId,
+                                status: "initializing",
+                            });
+                            return;
+                        }
+
+                        // Only an editor or owner can initialize.
+                        if (!canEdit(role)) {
+                            socket.emit("yjs-sync", {
+                                documentId,
+                                status: "initializing",
+                            });
+                            return;
+                        }
+
+                        // Give this socket a time-limited claim.
+                        if (!existingClaim) {
+                            const timeout = setTimeout(() => {
+                                releaseYjsInitializationClaim(
+                                    documentId,
+                                    socket.id
+                                );
+                            }, 30000);
+
+                            yjsInitializationClaims.set(documentId, {
+                                socketId: socket.id,
+                                timeout,
+                            });
+                        }
+
+                        socket.emit("yjs-sync", {
+                            documentId,
+                            status: "ready",
+                            state: Y.encodeStateAsUpdate(ydoc),
+                            shouldInitialize: true,
+                            legacyContent,
+                        });
+
+                        return;
+                    }
+
+                    // No legacy migration is required.
+                    socket.emit("yjs-sync", {
+                        documentId,
+                        status: "ready",
+                        state: Y.encodeStateAsUpdate(ydoc),
+                        shouldInitialize: false,
+                        legacyContent: null,
+                    });
+
+                } catch (error) {
+                    console.error(
+                        "Error sending Yjs state:",
+                        error
+                    );
+
+                    socket.emit(
+                        "yjs-error",
+                        "Unable to synchronize document."
+                    );
+                }
+            }
+        );
+
+        socket.on(
+            "yjs-initialize",
+            async (
+                documentId: string,
+                updateData: unknown
+            ) => {
+                let candidate: Y.Doc | null = null;
+
+                try {
+                    const role = await authorizeDocument(
+                        socket,
+                        documentId,
+                        true
+                    );
+
+                    if (!role) return;
+
+                    // Verify that this socket owns the initialization claim.
+                    const claim =
+                        yjsInitializationClaims.get(documentId);
+
+                    if (!claim || claim.socketId !== socket.id) {
+                        socket.emit(
+                            "yjs-error",
+                            "You do not own the initialization claim."
+                        );
+                        return;
+                    }
+
+                    const update = toYjsUpdate(updateData);
+
+                    if (
+                        !update ||
+                        update.byteLength === 0 ||
+                        update.byteLength > 10 * 1024 * 1024
+                    ) {
+                        socket.emit(
+                            "yjs-error",
+                            "Invalid initialization data."
+                        );
+                        return;
+                    }
+
+                    const ydoc = await getYDocument(documentId);
+
+                    // Build the new state separately before modifying live state.
+                    candidate = new Y.Doc();
+
+                    Y.applyUpdate(
+                        candidate,
+                        Y.encodeStateAsUpdate(ydoc)
+                    );
+
+                    Y.applyUpdate(candidate, update);
+
+                    const state = Buffer.from(
+                        Y.encodeStateAsUpdate(candidate)
+                    );
+
+                    // Persist before publishing the initialized state.
+                    await prisma.document.update({
+                        where: { id: documentId },
+                        data: { yjsState: state },
+                    });
+
+                    // Apply the same update to the live server document.
+                    Y.applyUpdate(ydoc, update, socket.id);
+
+                    legacyDocumentContent.delete(documentId);
+
+                    releaseYjsInitializationClaim(
+                        documentId,
+                        socket.id,
+                        false
+                    );
+
+                    // Inform other collaborators of the new document state.
+                    socket.to(documentId).emit(
+                        "yjs-update",
+                        documentId,
+                        update
+                    );
+
+                    io.to(documentId).emit(
+                        "yjs-initialized",
+                        documentId
+                    );
+
+                    console.log(
+                        `Yjs initialization completed: ${documentId}`
+                    );
+
+                } catch (error) {
+                    console.error(
+                        "Yjs initialization failed:",
+                        error
+                    );
+
+                    releaseYjsInitializationClaim(
+                        documentId,
+                        socket.id
+                    );
+
+                    socket.emit(
+                        "yjs-error",
+                        "Unable to initialize collaborative document."
+                    );
+                } finally {
+                    candidate?.destroy();
+                }
+            }
+        );
+
+        // --------------------------------------------------
+        // RECEIVE YJS UPDATE
+        // OWNER / EDITOR ONLY
+        // --------------------------------------------------
+
+        socket.on(
+            "yjs-update",
+            async (
+                documentId: string,
+                updateData: unknown
+            ) => {
+                try {
+                    const role = await authorizeDocument(
+                        socket,
+                        documentId,
+                        true
+                    );
+
+                    if (!role) return;
+
+                    if (yjsInitializationClaims.has(documentId)) {
+                        socket.emit(
+                            "yjs-error",
+                            "Document initialization is in progress."
+                        );
+                        return;
+                    }
+
+                    const update = toYjsUpdate(updateData);
+
+                    if (
+                        !update ||
+                        update.byteLength === 0 ||
+                        update.byteLength > 5 * 1024 * 1024
+                    ) {
+                        return;
+                    }
+
+                    const ydoc = await getYDocument(documentId);
+
+                    // Apply the incoming CRDT update.
+                    Y.applyUpdate(ydoc, update, socket.id);
+
+                    // Broadcast to other collaborators.
+                    socket.to(documentId).emit(
+                        "yjs-update",
+                        documentId,
+                        update
+                    );
+                } catch (error) {
+                    console.error(
+                        "Error processing Yjs update:",
+                        error
+                    );
+
+                    socket.emit(
+                        "yjs-error",
+                        "Unable to apply document update."
+                    );
+                }
+            }
+        );
     });
 
     return io;
