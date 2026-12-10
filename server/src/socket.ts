@@ -62,6 +62,12 @@ export const setupSocket = (httpServer: HttpServer) => {
         YjsInitializationClaim
     >();
 
+    const documentIdleSince = new Map<string, number>();
+    const documentCleanupInProgress = new Set<string>();
+
+    const DOCUMENT_IDLE_TIMEOUT = 5 * 60 * 1000;
+    const DOCUMENT_CLEANUP_INTERVAL = 60 * 1000;
+
     // --------------------------------------------------
     // PER-DOCUMENT OPERATION LOCK
     // --------------------------------------------------
@@ -268,6 +274,139 @@ export const setupSocket = (httpServer: HttpServer) => {
     });
 
     // --------------------------------------------------
+    // IDLE DOCUMENT LIFECYCLE MANAGEMENT
+    // --------------------------------------------------
+
+    const hasConnectedUsers = (documentId: string): boolean => {
+        return (io.sockets.adapter.rooms.get(documentId)?.size ?? 0) > 0;
+    };
+
+    const markDocumentIdle = (documentId: string) => {
+        if (!hasConnectedUsers(documentId)) {
+            documentIdleSince.set(documentId, Date.now());
+        }
+    };
+
+    const cleanupIdleDocument = async (
+        documentId: string,
+        idleTimestamp: number
+    ): Promise<void> => {
+        if (documentCleanupInProgress.has(documentId)) {
+            return;
+        }
+
+        documentCleanupInProgress.add(documentId);
+
+        try {
+            await runDocumentOperation(documentId, async () => {
+                // Another user may have joined while cleanup was queued.
+                if (
+                    hasConnectedUsers(documentId) ||
+                    documentIdleSince.get(documentId) !== idleTimestamp
+                ) {
+                    return;
+                }
+
+                // Do not interfere with an active initialization.
+                if (yjsInitializationClaims.has(documentId)) {
+                    return;
+                }
+
+                // Wait for an unfinished document load, if one exists.
+                const loading = yDocumentLoading.get(documentId);
+
+                if (loading) {
+                    await loading;
+                }
+
+                // A user may have joined while the document was loading.
+                if (
+                    hasConnectedUsers(documentId) ||
+                    documentIdleSince.get(documentId) !== idleTimestamp
+                ) {
+                    return;
+                }
+
+                const ydoc = yDocuments.get(documentId);
+
+                // Cancel pending debounced persistence.
+                const timer = yPersistenceTimers.get(documentId);
+
+                if (timer) {
+                    clearTimeout(timer);
+                    yPersistenceTimers.delete(documentId);
+                }
+
+                // Persist the latest complete state before eviction.
+                if (ydoc) {
+                    await persistCurrentYjsState(documentId, ydoc);
+                }
+
+                // Wait for any outstanding database write.
+                const pendingPersistence =
+                    yPersistenceQueues.get(documentId);
+
+                if (pendingPersistence) {
+                    await pendingPersistence;
+                }
+
+                // Final safety check immediately before destroying state.
+                if (
+                    hasConnectedUsers(documentId) ||
+                    documentIdleSince.get(documentId) !== idleTimestamp ||
+                    yjsInitializationClaims.has(documentId)
+                ) {
+                    return;
+                }
+
+                if (ydoc) {
+                    yDocuments.delete(documentId);
+                    ydoc.destroy();
+                }
+
+                // Remove document-specific in-memory state.
+                documentVersions.delete(documentId);
+                documentSteps.delete(documentId);
+                documentMargins.delete(documentId);
+                roomUser.delete(documentId);
+                legacyDocumentContent.delete(documentId);
+                documentIdleSince.delete(documentId);
+
+                console.log(`Evicted inactive document: ${documentId}`);
+            });
+        } catch (error) {
+            console.error(
+                `Failed to clean up inactive document ${documentId}:`,
+                error
+            );
+        } finally {
+            documentCleanupInProgress.delete(documentId);
+        }
+    };
+
+    // Periodically identify inactive documents.
+    const idleCleanupInterval = setInterval(() => {
+        const now = Date.now();
+
+        for (const [documentId, idleTimestamp] of documentIdleSince) {
+            if (
+                now - idleTimestamp >= DOCUMENT_IDLE_TIMEOUT &&
+                !hasConnectedUsers(documentId)
+            ) {
+                void cleanupIdleDocument(documentId, idleTimestamp);
+            }
+        }
+    }, DOCUMENT_CLEANUP_INTERVAL);
+
+    // Do not keep the Node.js process alive solely for this interval.
+    idleCleanupInterval.unref?.();
+
+    // Release the cleanup interval when the HTTP server closes.
+    httpServer.once("close", () => {
+        clearInterval(idleCleanupInterval);
+    });
+
+    // --------------------------------------------------
     // INITIALIZATION CLAIM MANAGEMENT
     // --------------------------------------------------
 
@@ -427,6 +566,7 @@ export const setupSocket = (httpServer: HttpServer) => {
         socket.data.joinedDocuments = joinedDocuments;
 
         removePresence(socket, documentId);
+        markDocumentIdle(documentId);
     };
 
     // --------------------------------------------------
@@ -546,6 +686,8 @@ export const setupSocket = (httpServer: HttpServer) => {
                         callback?.({ ok: true });
                         return;
                     }
+
+                    documentIdleSince.delete(documentId);
 
                     // Mark as joining before awaiting socket.join().
                     // This prevents duplicate concurrent join requests.
@@ -865,6 +1007,7 @@ export const setupSocket = (httpServer: HttpServer) => {
                     documentId,
                     socket.id
                 );
+                markDocumentIdle(documentId);
             }
 
             joinedDocuments.clear();
