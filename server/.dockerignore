@@ -1,0 +1,28 @@
+
+# Dependencies
+node_modules
+
+# Build output
+dist
+build
+
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+
+# Git
+.git
+.gitignore
+
+# Logs
+npm-debug.log*
+*.log
+
+# Editor and OS files
+.vscode
+.idea
+.DS_Store
+
+# TypeScript
+*.tsbuildinfo

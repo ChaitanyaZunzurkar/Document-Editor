@@ -71,13 +71,17 @@ export const setupSocket = (httpServer: HttpServer) => {
     // --------------------------------------------------
     // PER-DOCUMENT OPERATION LOCK
     // --------------------------------------------------
+    let isShuttingDown = false;
 
     const runDocumentOperation = async <T>(
         documentId: string,
         operation: () => Promise<T>
     ): Promise<T> => {
-        const previous =
-            documentOperationQueues.get(documentId) ?? Promise.resolve();
+        if (isShuttingDown) {
+            throw new Error("Server is shutting down.");
+        }
+
+        const previous = documentOperationQueues.get(documentId) ?? Promise.resolve();
 
         let release!: () => void;
 
@@ -1385,5 +1389,62 @@ export const setupSocket = (httpServer: HttpServer) => {
         );
     });
 
-    return io;
+    const shutdown = async (): Promise<void> => {
+        console.log("Starting Socket.IO graceful shutdown...");
+
+        // Stop periodic idle-document cleanup.
+        clearInterval(idleCleanupInterval);
+
+        // Close Socket.IO and disconnect connected clients.
+        await new Promise<void>((resolve) => {
+            io.close(() => resolve());
+        });
+
+        // Cancel pending debounce timers.
+        for (const timer of yPersistenceTimers.values()) {
+            clearTimeout(timer);
+        }
+
+        yPersistenceTimers.clear();
+
+        // Persist the latest state of every loaded Yjs document.
+        const persistenceResults = await Promise.allSettled(
+            Array.from(yDocuments.entries()).map(
+                async ([documentId, ydoc]) => {
+                    await persistCurrentYjsState(documentId, ydoc);
+                }
+            )
+        );
+
+        // Wait for any remaining queued persistence operations.
+        const pendingQueues = Array.from(yPersistenceQueues.values());
+
+        const queueResults = await Promise.allSettled(pendingQueues);
+
+        const failures = [...persistenceResults, ...queueResults]
+            .filter((result) => result.status === "rejected");
+
+        if (failures.length > 0) {
+            console.error(
+                `${failures.length} Yjs persistence operation(s) failed during shutdown.`
+            );
+
+            failures.forEach((failure) => {
+                if (failure.status === "rejected") {
+                    console.error(failure.reason);
+                }
+            });
+        }
+
+        // Release in-memory Yjs documents.
+        for (const ydoc of yDocuments.values()) {
+            ydoc.destroy();
+        }
+
+        yDocuments.clear();
+
+        console.log("Socket.IO graceful shutdown completed.");
+    };
+
+    return { io, shutdown };
 };
