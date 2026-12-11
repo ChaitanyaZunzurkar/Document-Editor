@@ -16,15 +16,17 @@ interface DocumentInviteEmailProps {
   documentTitle: string;
   documentLink: string;
   role: string;
+  isRegistrationInvite?: boolean;
 }
 
 export const DocumentInviteEmail = ({
-  inviterName = "Chaitanya Zunzurkar",
+  inviterName = "A collaborator",
   documentTitle = "Untitled Document",
   documentLink = "https://your-app.com",
   role = "VIEWER",
+  isRegistrationInvite = false,
 }: DocumentInviteEmailProps) => {
-  const previewText = `${inviterName} invited you to edit a document`;
+  const previewText = `${inviterName} invited you to collaborate on a document`;
 
   return (
     <Html>
@@ -33,11 +35,20 @@ export const DocumentInviteEmail = ({
       <Body style={main}>
         <Container style={container}>
           <Heading style={h1}>Document Invitation</Heading>
+
           <Text style={text}>Hello!</Text>
+
           <Text style={text}>
             <strong>{inviterName}</strong> has invited you to collaborate on a
             document as a <strong>{role.toLowerCase()}</strong>.
           </Text>
+
+          {isRegistrationInvite && (
+            <Text style={text}>
+              You don't have an account yet. Accept this invitation and sign in
+              using the email address that received this message.
+            </Text>
+          )}
 
           <Section style={documentSection}>
             <Text style={documentTitleStyle}>📄 {documentTitle}</Text>
@@ -45,7 +56,7 @@ export const DocumentInviteEmail = ({
 
           <Section style={buttonContainer}>
             <Button style={button} href={documentLink}>
-              Open Document
+              {isRegistrationInvite ? "Accept Invitation" : "Open Document"}
             </Button>
           </Section>
 
@@ -59,7 +70,6 @@ export const DocumentInviteEmail = ({
   );
 };
 
-// --- Styles ---
 const main = {
   backgroundColor: "#f6f9fc",
   padding: "40px 0",

@@ -41,6 +41,25 @@ model Document {
   updatedAt     DateTime       @updatedAt
 
   threads Thread[]
+  invitations DocumentInvitation[]
+}
+
+model DocumentInvitation {
+  id         String   @id @default(cuid())
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  email      String
+  role       Role     @default(VIEWER)
+
+  token      String   @unique
+  expiresAt  DateTime
+  acceptedAt DateTime?
+
+  createdAt  DateTime @default(now())
+
+  @@unique([documentId, email])
+  @@index([email])
 }
 
 model Collaborator {
