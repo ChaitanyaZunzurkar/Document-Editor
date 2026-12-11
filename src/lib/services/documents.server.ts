@@ -1,4 +1,3 @@
-
 import 'server-only';
 import { prisma } from '@/lib/prisma';
 import { auth } from '@/auth';
@@ -23,10 +22,10 @@ export const getDocumentByIdServer = async (id: string) => {
             ]
         },
         include: {
+            owner: true,
             collaborators: {
-                select: {
-                    userId: true,
-                    role: true
+                include: {
+                    user: true
                 }
             }
         }
